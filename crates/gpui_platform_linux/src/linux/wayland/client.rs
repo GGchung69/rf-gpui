@@ -95,7 +95,7 @@ use crate::linux::{
     modifiers_from_xkb, new_xkb_context, open_uri_internal, read_fd_with_timeout,
     reveal_path_internal,
     wayland::{
-        clipboard::{Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES},
+        clipboard::{Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES, offered_mime_types},
         cursor::Cursor,
         serial::{ActivationContext, Serial, SerialKind, SerialTracker},
         to_shape,
@@ -533,10 +533,84 @@ pub(crate) enum DataSourceKind {
     Drag,
 }
 
+pub(crate) struct DragIcon {
+    surface: wl_surface::WlSurface,
+    buffer: wl_buffer::WlBuffer,
+    pool: wl_shm_pool::WlShmPool,
+}
+
+impl DragIcon {
+    fn create(globals: &Globals, image: &gpui::BgraImage) -> Option<Self> {
+        use std::io::Write;
+        use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+
+        let width = image.size().width.0;
+        let height = image.size().height.0;
+        let bytes = image.as_bytes();
+        if width <= 0 || height <= 0 || bytes.is_empty() {
+            return None;
+        }
+        let stride = width.checked_mul(4)?;
+        let len = i32::try_from(bytes.len()).ok()?;
+        let raw_fd = unsafe { libc::memfd_create(c"gpui-dnd-icon".as_ptr(), libc::MFD_CLOEXEC) };
+        if raw_fd < 0 {
+            return None;
+        }
+        let owned_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let mut file = std::fs::File::from(owned_fd);
+        file.write_all(bytes).ok()?;
+        file.flush().ok()?;
+
+        let pool = globals.shm.create_pool(file.as_fd(), len, &globals.qh, ());
+        let buffer = pool.create_buffer(
+            0,
+            width,
+            height,
+            stride,
+            wl_shm::Format::Argb8888,
+            &globals.qh,
+            (),
+        );
+        let surface = globals.compositor.create_surface(&globals.qh, ());
+        // Empty input region so the drag icon never intercepts pointer/DnD hit-testing.
+        let empty_region = globals.compositor.create_region(&globals.qh, ());
+        surface.set_input_region(Some(&empty_region));
+        empty_region.destroy();
+
+        const OFFSET_X: i32 = 14;
+        const OFFSET_Y: i32 = 14;
+        if surface.version() >= wl_surface::REQ_OFFSET_SINCE {
+            surface.attach(Some(&buffer), 0, 0);
+            surface.offset(OFFSET_X, OFFSET_Y);
+        } else {
+            surface.attach(Some(&buffer), OFFSET_X, OFFSET_Y);
+        }
+        if surface.version() >= wl_surface::REQ_DAMAGE_BUFFER_SINCE {
+            surface.damage_buffer(0, 0, width, height);
+        } else {
+            surface.damage(0, 0, width, height);
+        }
+        surface.commit();
+
+        Some(Self {
+            surface,
+            buffer,
+            pool,
+        })
+    }
+
+    fn destroy(self) {
+        self.surface.destroy();
+        self.buffer.destroy();
+        self.pool.destroy();
+    }
+}
+
 pub(crate) struct ExternalDrag {
     source: wl_data_source::WlDataSource,
     bytes: Vec<u8>,
     window: WaylandWindowStatePtr,
+    icon: Option<DragIcon>,
 }
 
 fn file_uri_list(paths: &FileDragPaths) -> String {
@@ -715,12 +789,23 @@ impl WaylandClientStatePtr {
             data_device_manager.create_data_source(&state.globals.qh, DataSourceKind::Drag);
         source.offer(FILE_LIST_MIME_TYPE.to_string());
         source.set_actions(DndAction::Copy | DndAction::Move);
-        data_device.start_drag(Some(&source), surface, None, serial.as_raw());
+        let icon = paths
+            .icon()
+            .and_then(|image| DragIcon::create(&state.globals, image));
+        let icon_surface = icon.as_ref().map(|i| &i.surface);
+        data_device.start_drag(Some(&source), surface, icon_surface, serial.as_raw());
 
+        if let Some(prev) = state.external_drag.take() {
+            prev.source.destroy();
+            if let Some(prev_icon) = prev.icon {
+                prev_icon.destroy();
+            }
+        }
         state.external_drag = Some(ExternalDrag {
             source,
             bytes: uri_list.into_bytes(),
             window,
+            icon,
         });
         true
     }
@@ -1504,7 +1589,7 @@ impl WaylandConnection {
             return;
         };
         if state.mouse_focused_window.is_some() || state.keyboard_focused_window.is_some() {
-            let mime_types = Clipboard::mime_types(&item);
+            let offered = offered_mime_types(&item);
             state.clipboard.set(item);
             let Some(serial) = state.serial_tracker.selection_serial() else {
                 log::warn!(
@@ -1514,7 +1599,7 @@ impl WaylandConnection {
             };
             let data_source = data_device_manager
                 .create_data_source(&state.globals.qh, DataSourceKind::Clipboard);
-            for mime_type in mime_types {
+            for mime_type in offered {
                 data_source.offer(mime_type);
             }
             data_source.offer(state.clipboard.self_mime());
@@ -3157,6 +3242,9 @@ impl Dispatch<wl_data_source::WlDataSource, DataSourceKind> for WaylandClientSta
                     return;
                 };
                 external_drag.source.destroy();
+                if let Some(icon) = external_drag.icon {
+                    icon.destroy();
+                }
 
                 let input = PlatformInput::FileDrop(FileDropEvent::Ended);
                 drop(state);

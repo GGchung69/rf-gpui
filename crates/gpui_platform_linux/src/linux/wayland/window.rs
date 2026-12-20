@@ -2127,6 +2127,10 @@ impl PlatformWindow for WaylandWindow {
         true
     }
 
+    fn promotes_external_drag_immediately(&self) -> bool {
+        true
+    }
+
     fn start_external_drag(&self, payload: &ExternalDragPayload) -> bool {
         let state = self.borrow();
         state.client.start_external_drag(&state.surface, payload)

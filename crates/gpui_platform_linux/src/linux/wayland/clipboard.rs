@@ -10,12 +10,51 @@ use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
 
 use crate::linux::platform::{PIPE_READ_TIMEOUT, clipboard_image, read_fd_with_timeout};
-use gpui::{ClipboardImagePreferences, ClipboardItem, Image, ImageFormat};
+use gpui::{ClipboardEntry, ClipboardImagePreferences, ClipboardItem, Image, ImageFormat};
+use url::Url;
 
 /// Text mime types that we'll offer to other programs.
 pub(crate) const TEXT_MIME_TYPES: [&str; 3] =
     ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
 pub(crate) const FILE_LIST_MIME_TYPE: &str = "text/uri-list";
+pub(crate) const GNOME_COPIED_FILES_MIME_TYPE: &str = "x-special/gnome-copied-files";
+
+pub(crate) fn offered_mime_types(item: &ClipboardItem) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |mime: &str| {
+        if !out.iter().any(|existing: &String| existing == mime) {
+            out.push(mime.to_string());
+        }
+    };
+    let mut has_paths = false;
+    let mut has_text = false;
+    for entry in &item.entries {
+        match entry {
+            ClipboardEntry::ExternalPaths(paths) if !paths.paths().is_empty() => {
+                has_paths = true;
+            }
+            ClipboardEntry::String(_) => {
+                has_text = true;
+            }
+            ClipboardEntry::Image(image) => {
+                push(image.format.mime_type());
+            }
+            ClipboardEntry::ExternalPaths(_) => {}
+        }
+    }
+    if has_paths {
+        push(GNOME_COPIED_FILES_MIME_TYPE);
+        push(FILE_LIST_MIME_TYPE);
+        for mime in TEXT_MIME_TYPES {
+            push(mime);
+        }
+    } else if has_text {
+        for mime in TEXT_MIME_TYPES {
+            push(mime);
+        }
+    }
+    out
+}
 
 /// Text mime types that we'll accept from other programs.
 pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "UTF8_STRING"];
@@ -184,30 +223,75 @@ impl Clipboard {
         self.self_mime.clone()
     }
 
-    /// The mime types to offer for `item`: its image's, then text.
+    /// The mime types to offer for `item`: file lists, text, and images.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn mime_types(item: &ClipboardItem) -> Vec<String> {
-        let mut types = Vec::new();
-        if let Some(image) = clipboard_image(item) {
-            types.push(image.format.mime_type().to_string());
-        }
-        if item.text().is_some() {
-            types.extend(TEXT_MIME_TYPES.map(str::to_owned));
-        }
-        types
+        offered_mime_types(item)
     }
 
     pub(super) fn send(&self, mime_type: String, fd: OwnedFd) {
         let Some(contents) = self.contents.as_ref() else {
             return;
         };
+        if mime_type == GNOME_COPIED_FILES_MIME_TYPE {
+            if let Some(paths) = contents.entries.iter().find_map(|entry| match entry {
+                ClipboardEntry::ExternalPaths(paths) if !paths.paths().is_empty() => Some(paths),
+                _ => None,
+            }) {
+                let is_cut = contents.entries.iter().any(|entry| match entry {
+                    ClipboardEntry::String(s) => s.metadata.as_deref() == Some("cut"),
+                    _ => false,
+                });
+                let mut payload = String::from(if is_cut { "cut" } else { "copy" });
+                for path in paths.paths() {
+                    if let Ok(url) = Url::from_file_path(path) {
+                        payload.push('\n');
+                        payload.push_str(url.as_str());
+                    }
+                }
+                self.send_bytes(fd, payload.into_bytes());
+                return;
+            }
+        }
+        if mime_type == FILE_LIST_MIME_TYPE {
+            if let Some(paths) = contents.entries.iter().find_map(|entry| match entry {
+                ClipboardEntry::ExternalPaths(paths) if !paths.paths().is_empty() => Some(paths),
+                _ => None,
+            }) {
+                let mut payload = String::new();
+                for path in paths.paths() {
+                    if let Ok(url) = Url::from_file_path(path) {
+                        payload.push_str(url.as_str());
+                        payload.push_str("\r\n");
+                    }
+                }
+                self.send_bytes(fd, payload.into_bytes());
+                return;
+            }
+        }
+        if TEXT_MIME_TYPES.contains(&mime_type.as_str()) {
+            if let Some(text) = contents.text() {
+                self.send_bytes(fd, text.into_bytes());
+                return;
+            }
+            if let Some(paths) = contents.entries.iter().find_map(|entry| match entry {
+                ClipboardEntry::ExternalPaths(paths) if !paths.paths().is_empty() => Some(paths),
+                _ => None,
+            }) {
+                let plain = paths
+                    .paths()
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.send_bytes(fd, plain.into_bytes());
+                return;
+            }
+        }
         if let Some(image) = clipboard_image(contents)
             && image.format.mime_type() == mime_type
         {
             self.send_bytes(fd, image.bytes.clone());
-        } else if TEXT_MIME_TYPES.contains(&mime_type.as_str())
-            && let Some(text) = contents.text()
-        {
-            self.send_bytes(fd, text.into_bytes());
         }
     }
 
