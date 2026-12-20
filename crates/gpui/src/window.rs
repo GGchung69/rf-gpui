@@ -6731,7 +6731,9 @@ impl Window {
         if mouse_move.pressed_button != Some(MouseButton::Left) {
             return;
         }
-        if Bounds::new(Point::default(), self.viewport_size).contains(&mouse_move.position) {
+        if !self.platform_window.promotes_external_drag_immediately()
+            && Bounds::new(Point::default(), self.viewport_size).contains(&mouse_move.position)
+        {
             return;
         }
         if !self.platform_window.can_start_external_drag() {

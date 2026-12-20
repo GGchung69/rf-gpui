@@ -841,7 +841,10 @@ pub enum ExternalDragPayload {
 /// Paths handed to the platform for a native file drag. Directory metadata is
 /// provided by the caller to avoid querying it when the platform drag starts.
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
-pub struct FileDragPaths(SmallVec<[(PathBuf, bool); 2]>);
+pub struct FileDragPaths {
+    entries: SmallVec<[(PathBuf, bool); 2]>,
+    icon: Option<std::sync::Arc<crate::BgraImage>>,
+}
 
 impl FileDragPaths {
     /// Creates a native file-drag payload from paths paired with whether each path is a directory.
@@ -850,8 +853,8 @@ impl FileDragPaths {
     /// application receiving the drop would resolve them against its own. Paths that can't be
     /// resolved, such as empty ones, are left out.
     pub fn new(entries: impl IntoIterator<Item = (PathBuf, bool)>) -> Self {
-        Self(
-            entries
+        Self {
+            entries: entries
                 .into_iter()
                 .filter_map(|(path, is_directory)| {
                     if path.is_absolute() {
@@ -866,12 +869,25 @@ impl FileDragPaths {
                     }
                 })
                 .collect(),
-        )
+            icon: None,
+        }
+    }
+
+    /// Attaches a premultiplied BGRA8 drag icon image for platforms that display a drag surface
+    /// (such as Wayland `wl_data_device.start_drag`).
+    pub fn with_icon(mut self, icon: std::sync::Arc<crate::BgraImage>) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+
+    /// Optional premultiplied BGRA8 drag icon image.
+    pub fn icon(&self) -> Option<&std::sync::Arc<crate::BgraImage>> {
+        self.icon.as_ref()
     }
 
     /// The dragged paths, each paired with whether it is a directory. Every path is absolute.
     pub fn entries(&self) -> &[(PathBuf, bool)] {
-        &self.0
+        &self.entries
     }
 }
 
