@@ -2408,8 +2408,15 @@ impl Window {
                             handle.window_id()
                         )
                     })
-                    .log_err()
-                    .unwrap_or(None)
+                    // While a modal loop of the system holds the app (a drag and drop: `DoDragDrop`), Windows keeps asking
+                    // the window under the pointer what it is, and the app cannot be borrowed for the answer: the window
+                    // controls are simply not hit then. It was logged as an error at every pointer move, a thousand lines
+                    // in a reporter's log during drags on a slow PC; it is said once now.
+                    .unwrap_or_else(|e| {
+                        static ONCE: std::sync::Once = std::sync::Once::new();
+                        ONCE.call_once(|| log::warn!("{e:#} (said once a run)"));
+                        None
+                    })
             });
             cfg_select! {
                 target_os = "windows" => platform_window.on_hit_test_window_control(hit_test),
