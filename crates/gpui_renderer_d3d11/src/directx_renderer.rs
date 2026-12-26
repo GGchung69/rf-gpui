@@ -2245,7 +2245,25 @@ impl FrameLatency {
     /// room.
     fn wait(&self) -> bool {
         let wait_ms = room_wait_ms(REFRESH_PERIOD_US.load(Ordering::Relaxed));
-        unsafe { WaitForSingleObject(self.0, wait_ms) == WAIT_OBJECT_0 }
+        let room = unsafe { WaitForSingleObject(self.0, wait_ms) == WAIT_OBJECT_0 };
+        if room {
+            self.drain();
+        }
+        room
+    }
+
+    /// Takes away the signals left over. The object counts: a frame presented without a wait
+    /// (the wait timed out) still signals when the compositor takes it, and each such signal
+    /// would let every later frame queue behind one not yet shown, so the pointer's highlight
+    /// trailed more the longer the window was used (rustyfiles issue 5966). With one frame
+    /// allowed in the queue, one signal per wait is all there is to have.
+    fn drain(&self) {
+        // Bounded, so a handle that stays signalled cannot hold the UI thread.
+        for _ in 0..16 {
+            if unsafe { WaitForSingleObject(self.0, 0) } != WAIT_OBJECT_0 {
+                break;
+            }
+        }
     }
 }
 
@@ -2324,7 +2342,16 @@ pub(crate) mod shader_resources {
 
 #[cfg(test)]
 mod frame_latency_tests {
-    use super::room_wait_ms;
+    use super::{FrameLatency, room_wait_ms};
+
+    #[test]
+    fn signals_left_over_from_unwaited_frames_do_not_pile_up() {
+        use windows::Win32::System::Threading::CreateSemaphoreW;
+        // Three signals standing, as after two frames presented without a wait.
+        let latency = FrameLatency(unsafe { CreateSemaphoreW(None, 3, 16, None) }.unwrap());
+        assert!(latency.wait());
+        assert!(!latency.wait());
+    }
 
     #[test]
     fn presenting_waits_a_little_over_one_refresh_period_and_never_long() {
