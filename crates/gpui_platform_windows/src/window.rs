@@ -454,10 +454,8 @@ impl WindowsWindowState {
     }
 
     fn notify_moved(&self) {
-        if let Some(mut callback) = self.callbacks.moved.take() {
-            callback();
-            self.callbacks.moved.set(Some(callback));
-        }
+        self.callbacks
+            .invoke(|callbacks| &callbacks.moved, |callback| callback());
     }
 
     fn placement(&self) -> Result<WINDOWPLACEMENT> {
@@ -553,10 +551,10 @@ impl WindowsWindowInner {
             return;
         }
         configure_dwm_dark_mode(self.hwnd, appearance, self.resources.windows_build_number);
-        if let Some(mut callback) = self.state.callbacks.appearance_changed.take() {
-            callback();
-            self.state.callbacks.appearance_changed.set(Some(callback));
-        }
+        self.state.callbacks.invoke(
+            |callbacks| &callbacks.appearance_changed,
+            |callback| callback(),
+        );
     }
 
     pub(crate) fn is_hovered(&self) -> bool {
@@ -845,13 +843,15 @@ impl WindowsWindowInner {
     /// Draws and presents the window's frame while it is still hidden, so that it is shown with
     /// its content.
     fn present_first_frame(&self) {
-        if let Some(mut request_frame) = self.state.callbacks.request_frame.take() {
-            request_frame(RequestFrameOptions {
-                require_presentation: true,
-                ..Default::default()
-            });
-            self.state.callbacks.request_frame.set(Some(request_frame));
-        }
+        self.state.callbacks.invoke(
+            |callbacks| &callbacks.request_frame,
+            |request_frame| {
+                request_frame(RequestFrameOptions {
+                    require_presentation: true,
+                    ..Default::default()
+                });
+            },
+        );
     }
 
     fn show_now(&self, show: SHOW_WINDOW_CMD) {
@@ -885,6 +885,7 @@ impl WindowsWindowInner {
 
 #[derive(Default)]
 struct Callbacks {
+    closed: Cell<bool>,
     request_frame: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
     input: Cell<Option<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>>,
     active_status_change: Cell<Option<Box<dyn FnMut(bool)>>>,
@@ -897,6 +898,62 @@ struct Callbacks {
     close: Cell<Option<Box<dyn FnOnce()>>>,
     hit_test_window_control: Cell<Option<Box<dyn FnMut() -> Option<WindowControlArea>>>>,
     appearance_changed: Cell<Option<Box<dyn FnMut()>>>,
+}
+
+impl Callbacks {
+    fn is_closed(&self) -> bool {
+        self.closed.get()
+    }
+
+    fn clear(&self) {
+        let Self {
+            closed,
+            request_frame,
+            input,
+            active_status_change,
+            visibility_change,
+            hovered_status_change,
+            resize,
+            moved,
+            display_changed,
+            should_close,
+            close,
+            hit_test_window_control,
+            appearance_changed,
+        } = self;
+        closed.set(true);
+        request_frame.take();
+        input.take();
+        active_status_change.take();
+        visibility_change.take();
+        hovered_status_change.take();
+        resize.take();
+        moved.take();
+        display_changed.take();
+        should_close.take();
+        close.take();
+        hit_test_window_control.take();
+        appearance_changed.take();
+    }
+
+    fn restore<T>(&self, slot: impl FnOnce(&Self) -> &Cell<Option<T>>, callback: T) {
+        if !self.closed.get() {
+            let cell = slot(self);
+            let current = cell.take();
+            cell.set(current.or(Some(callback)));
+        }
+    }
+
+    fn invoke<T, R>(
+        &self,
+        slot: impl Fn(&Self) -> &Cell<Option<T>>,
+        f: impl FnOnce(&mut T) -> R,
+    ) -> Option<R> {
+        let mut callback = slot(self).take()?;
+        let result = f(&mut callback);
+        self.restore(slot, callback);
+        Some(result)
+    }
 }
 
 struct WindowCreateContext {
@@ -1230,15 +1287,18 @@ impl rwh::HasDisplayHandle for WindowsWindow {
 
 impl Drop for WindowsWindow {
     fn drop(&mut self) {
+        // The GPUI window is already gone; drop every callback and prevent any
+        // in-flight callback from restoring itself while the HWND hides and
+        // awaits asynchronous destruction (rustyfiles issue 2095).
+        self.inner.state.callbacks.clear();
+        self.inner.state.restore_from_minimized.take();
+        self.inner.state.input_handler.take();
+        self.inner.state.pending_caption_cancel.take();
+        self.inner.state.a11y.close();
         if self.inner.destroyed.get() {
             return;
         }
         self.inner.unregister();
-        // Hiding the HWND can report deactivation and visibility changes after
-        // the GPUI window is gone.
-        self.inner.state.callbacks.active_status_change.take();
-        self.inner.state.callbacks.visibility_change.take();
-        self.inner.state.callbacks.request_frame.take();
         self.inner.dialog_owner.close();
         unsafe { ShowWindowAsync(self.inner.hwnd, SW_HIDE).ok().log_err() };
         let this = self.inner.clone();
@@ -1807,7 +1867,11 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
-        let action_handler = A11yActionHandler(callbacks.action);
+        let closed = self.state.a11y.closed.clone();
+        let action_handler = A11yActionHandler {
+            callback: callbacks.action,
+            closed: closed.clone(),
+        };
         let is_focused = unsafe { GetForegroundWindow() } == self.inner.hwnd;
 
         let adapter = accesskit_windows::Adapter::new(
@@ -1818,6 +1882,7 @@ impl PlatformWindow for WindowsWindow {
 
         let activation_handler = A11yActivationHandler {
             callback: callbacks.activation,
+            closed,
         };
 
         *self.state.a11y.adapter.borrow_mut() = Some(A11yAdapter {
@@ -1849,9 +1914,15 @@ impl PlatformWindow for WindowsWindow {
 struct A11yState {
     adapter: RefCell<Option<A11yAdapter>>,
     pending_focus: Cell<Option<bool>>,
+    closed: Arc<AtomicBool>,
 }
 
 impl A11yState {
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.pending_focus.take();
+    }
+
     fn with_adapter<T>(&self, f: impl FnOnce(&mut A11yAdapter) -> Option<T>) -> Option<T> {
         let result = self.adapter.borrow_mut().as_mut().and_then(f);
         self.flush_pending_focus();
@@ -1888,19 +1959,29 @@ struct A11yAdapter {
 
 struct A11yActivationHandler {
     callback: Box<dyn Fn() -> Option<accesskit::TreeUpdate> + Send + 'static>,
+    closed: Arc<AtomicBool>,
 }
 
 impl accesskit::ActivationHandler for A11yActivationHandler {
     fn request_initial_tree(&mut self) -> Option<accesskit::TreeUpdate> {
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
         (self.callback)()
     }
 }
 
-struct A11yActionHandler(Box<dyn Fn(accesskit::ActionRequest) + Send + 'static>);
+struct A11yActionHandler {
+    callback: Box<dyn Fn(accesskit::ActionRequest) + Send + 'static>,
+    closed: Arc<AtomicBool>,
+}
 
 impl accesskit::ActionHandler for A11yActionHandler {
     fn do_action(&mut self, request: accesskit::ActionRequest) {
-        (self.0)(request);
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        (self.callback)(request);
     }
 }
 
@@ -1998,10 +2079,10 @@ unsafe fn read_drag_paths(idata_obj: &IDataObject, fetch: bool) -> Option<SmallV
 
 impl WindowsDragDropHandler {
     fn handle_drag_drop(&self, input: PlatformInput) {
-        if let Some(mut func) = self.0.state.callbacks.input.take() {
-            func(input);
-            self.0.state.callbacks.input.set(Some(func));
-        }
+        self.0
+            .state
+            .callbacks
+            .invoke(|callbacks| &callbacks.input, |func| func(input));
     }
 }
 
@@ -2014,6 +2095,11 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
+        if self.0.state.callbacks.is_closed() {
+            // SAFETY: COM provides a writable `pdweffect` out-pointer for `IDropTarget::DragEnter`.
+            unsafe { *pdweffect = DROPEFFECT_NONE };
+            return Ok(());
+        }
         unsafe {
             let idata_obj = pdataobj.ok()?;
             let cursor_position = POINT { x: pt.x, y: pt.y };
@@ -2057,6 +2143,11 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
+        if self.0.state.callbacks.is_closed() {
+            // SAFETY: COM provides a writable `pdweffect` out-pointer for `IDropTarget::DragOver`.
+            unsafe { *pdweffect = DROPEFFECT_NONE };
+            return Ok(());
+        }
         let mut cursor_position = POINT { x: pt.x, y: pt.y };
         unsafe {
             crate::dnd_hint::set_allowed(*pdweffect);
@@ -2085,6 +2176,17 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
     }
 
     fn DragLeave(&self) -> windows::core::Result<()> {
+        if self.0.state.callbacks.is_closed() {
+            if DRAG_OVER.get() == self.0.hwnd.0 as isize {
+                // SAFETY: The drag helper belongs to this UI thread.
+                unsafe {
+                    self.0.resources.drop_target_helper.DragLeave().log_err();
+                }
+                DRAG_OVER.set(0);
+                crate::dnd_hint::clear_allowed();
+            }
+            return Ok(());
+        }
         unsafe {
             self.0.resources.drop_target_helper.DragLeave().log_err();
         }
@@ -2103,6 +2205,11 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
+        if self.0.state.callbacks.is_closed() {
+            // SAFETY: COM provides a writable `pdweffect` out-pointer for `IDropTarget::Drop`.
+            unsafe { *pdweffect = DROPEFFECT_NONE };
+            return Ok(());
+        }
         let idata_obj = pdataobj.ok()?;
         // A drop while a mouse button is still held is not the user's. A drop comes when the
         // drag's source takes the button for released; when it is wrong about that (rustyfiles
@@ -5980,5 +6087,340 @@ mod tests {
             top_offset: Cell::new(top),
             caption_height: Cell::new(top),
         }
+    }
+
+    #[test]
+    fn closing_a_window_clears_callbacks_before_mouse_leave() -> anyhow::Result<()> {
+        use super::{
+            A11yActionHandler, A11yActivationHandler, MODIFIERKEYS_FLAGS, WindowsDragDropHandler,
+        };
+        use accesskit::{Action, ActionHandler, ActionRequest, ActivationHandler, NodeId, TreeId};
+        use gpui::{
+            AppContext, Context, Empty, InteractiveElement, IntoElement, MouseButton, Render,
+            Styled, Window, WindowBounds, WindowOptions, div,
+        };
+        use std::{
+            cell::RefCell,
+            rc::Rc,
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+        };
+        use windows::Win32::{
+            Foundation::{LPARAM, POINTL, WPARAM},
+            System::Ole::{DROPEFFECT_COPY, DROPEFFECT_NONE, IDropTarget},
+            UI::{
+                Controls::WM_MOUSELEAVE,
+                Input::KeyboardAndMouse::GetCapture,
+                WindowsAndMessaging::{
+                    HTCLOSE, IsWindow, SIZE_MINIMIZED, SIZE_RESTORED, SendMessageW, WM_NCHITTEST,
+                    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE,
+                },
+            },
+        };
+
+        struct CloseOnRightClick {
+            closed: Rc<Cell<bool>>,
+        }
+
+        impl Render for CloseOnRightClick {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let closed = self.closed.clone();
+                div()
+                    .size_full()
+                    .on_mouse_down(MouseButton::Right, move |_, window, _| {
+                        closed.set(true);
+                        window.remove_window();
+                    })
+            }
+        }
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                let click = LPARAM(((10 & 0xffff) | (10 << 16)) as isize);
+
+                // 1. Closing a window programmatically must clear callbacks and reject
+                // post-close input, mouse capture, cached hit-test areas, a11y callbacks,
+                // and OLE drag-drop while the HWND is still live awaiting destruction.
+                let external = cx
+                    .open_window(
+                        WindowOptions {
+                            show: false,
+                            ..Default::default()
+                        },
+                        |_, cx| cx.new(|_| Empty),
+                    )
+                    .await?;
+                let external_hwnd = external.update(cx, |_, window, _| window_hwnd(window))?;
+                let external_inner = platform.window_for_test(external_hwnd).unwrap();
+                let hover_after_external = Rc::new(Cell::new(0usize));
+                let input_after_external = Rc::new(Cell::new(0usize));
+                let orig_hover = external_inner.state.callbacks.hovered_status_change.take();
+                let orig_input = external_inner.state.callbacks.input.take();
+                external_inner
+                    .state
+                    .callbacks
+                    .hovered_status_change
+                    .set(Some(Box::new({
+                        let hover_after_external = hover_after_external.clone();
+                        let mut orig_hover = orig_hover;
+                        move |hovered| {
+                            hover_after_external.set(hover_after_external.get() + 1);
+                            if let Some(cb) = orig_hover.as_mut() {
+                                cb(hovered);
+                            }
+                        }
+                    })));
+                external_inner.state.callbacks.input.set(Some(Box::new({
+                    let input_after_external = input_after_external.clone();
+                    let mut orig_input = orig_input;
+                    move |event| {
+                        input_after_external.set(input_after_external.get() + 1);
+                        orig_input
+                            .as_mut()
+                            .map_or(gpui::DispatchEventResult::default(), |cb| cb(event))
+                    }
+                })));
+                external_inner
+                    .state
+                    .last_control_area
+                    .set(Some(gpui::WindowControlArea::Close));
+                external.update(cx, |_, window, _| window.remove_window())?;
+                // Run every post-close HWND check before yielding to the executor so the
+                // queued asynchronous `DestroyWindow` task has not run yet.
+                // SAFETY: The HWND is still live on this UI thread until this task yields.
+                let hit = unsafe {
+                    anyhow::ensure!(
+                        IsWindow(Some(external_hwnd)).as_bool(),
+                        "external HWND destroyed before post-close checks"
+                    );
+                    SendMessageW(external_hwnd, WM_MOUSELEAVE, None, None);
+                    SendMessageW(external_hwnd, WM_RBUTTONDOWN, Some(WPARAM(2)), Some(click));
+                    anyhow::ensure!(
+                        GetCapture().is_invalid(),
+                        "mouse-down captured the mouse on a closed window"
+                    );
+                    SendMessageW(external_hwnd, WM_NCHITTEST, None, Some(click)).0
+                };
+                anyhow::ensure!(
+                    hover_after_external.get() == 0,
+                    "hovered_status_change ran {} time(s) after remove_window",
+                    hover_after_external.get()
+                );
+                anyhow::ensure!(
+                    input_after_external.get() == 0,
+                    "input ran {} time(s) after remove_window",
+                    input_after_external.get()
+                );
+                anyhow::ensure!(
+                    hit != HTCLOSE as isize,
+                    "WM_NCHITTEST returned cached HTCLOSE on a closed window"
+                );
+
+                let a11y_calls = Arc::new(AtomicUsize::new(0));
+                let mut activation = A11yActivationHandler {
+                    callback: Box::new({
+                        let a11y_calls = a11y_calls.clone();
+                        move || {
+                            a11y_calls.fetch_add(1, Ordering::Relaxed);
+                            None
+                        }
+                    }),
+                    closed: external_inner.state.a11y.closed.clone(),
+                };
+                let mut action = A11yActionHandler {
+                    callback: Box::new({
+                        let a11y_calls = a11y_calls.clone();
+                        move |_| {
+                            a11y_calls.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }),
+                    closed: external_inner.state.a11y.closed.clone(),
+                };
+                anyhow::ensure!(activation.request_initial_tree().is_none());
+                action.do_action(ActionRequest {
+                    action: Action::Focus,
+                    target_tree: TreeId::ROOT,
+                    target_node: NodeId(0),
+                    data: None,
+                });
+                anyhow::ensure!(
+                    a11y_calls.load(Ordering::Relaxed) == 0,
+                    "a11y handler forwarded a callback after remove_window"
+                );
+
+                let drop_target: IDropTarget =
+                    WindowsDragDropHandler(external_inner.clone(), RefCell::default()).into();
+                let mut effect = DROPEFFECT_COPY;
+                // SAFETY: `drop_target` lives on this UI thread and `effect` is a valid out-pointer.
+                unsafe {
+                    drop_target.DragOver(
+                        MODIFIERKEYS_FLAGS(0),
+                        POINTL { x: 10, y: 10 },
+                        &mut effect,
+                    )?;
+                }
+                anyhow::ensure!(
+                    effect == DROPEFFECT_NONE,
+                    "DragOver returned {effect:?} instead of DROPEFFECT_NONE on a closed window"
+                );
+                let mut drop_effect = DROPEFFECT_COPY;
+                // SAFETY: `drop_target` lives on this UI thread and `drop_effect` is a valid out-pointer.
+                unsafe {
+                    drop_target.Drop(
+                        None,
+                        MODIFIERKEYS_FLAGS(0),
+                        POINTL { x: 10, y: 10 },
+                        &mut drop_effect,
+                    )?;
+                }
+                anyhow::ensure!(
+                    drop_effect == DROPEFFECT_NONE,
+                    "Drop returned {drop_effect:?} instead of DROPEFFECT_NONE on a closed window"
+                );
+
+                // 2. Closing a window from inside its own `input` callback must not let the outer
+                // message handler restore the callback back onto the dropped window.
+                let closed = Rc::new(Cell::new(false));
+                let reentrant = cx
+                    .open_window(
+                        WindowOptions {
+                            show: false,
+                            ..Default::default()
+                        },
+                        {
+                            let closed = closed.clone();
+                            move |_, cx| cx.new(|_| CloseOnRightClick { closed })
+                        },
+                    )
+                    .await?;
+                let reentrant_hwnd = reentrant.update(cx, |_, window, _| window_hwnd(window))?;
+                let reentrant_inner = platform.window_for_test(reentrant_hwnd).unwrap();
+                let hover_after_reentrant = Rc::new(Cell::new(0usize));
+                let input_after_reentrant = Rc::new(Cell::new(0usize));
+                let orig_hover = reentrant_inner.state.callbacks.hovered_status_change.take();
+                let orig_input = reentrant_inner.state.callbacks.input.take();
+                reentrant_inner
+                    .state
+                    .callbacks
+                    .hovered_status_change
+                    .set(Some(Box::new({
+                        let closed = closed.clone();
+                        let hover_after_reentrant = hover_after_reentrant.clone();
+                        let mut orig_hover = orig_hover;
+                        move |hovered| {
+                            if closed.get() {
+                                hover_after_reentrant.set(hover_after_reentrant.get() + 1);
+                            }
+                            if let Some(cb) = orig_hover.as_mut() {
+                                cb(hovered);
+                            }
+                        }
+                    })));
+                reentrant_inner.state.callbacks.input.set(Some(Box::new({
+                    let closed = closed.clone();
+                    let input_after_reentrant = input_after_reentrant.clone();
+                    let mut orig_input = orig_input;
+                    move |event| {
+                        if closed.get() {
+                            input_after_reentrant.set(input_after_reentrant.get() + 1);
+                        }
+                        orig_input
+                            .as_mut()
+                            .map_or(gpui::DispatchEventResult::default(), |cb| cb(event))
+                    }
+                })));
+                // SAFETY: The HWND belongs to this UI thread; all messages carry only values.
+                unsafe {
+                    SendMessageW(reentrant_hwnd, WM_RBUTTONDOWN, Some(WPARAM(2)), Some(click));
+                    anyhow::ensure!(closed.get(), "right-click did not close the window");
+                    anyhow::ensure!(
+                        IsWindow(Some(reentrant_hwnd)).as_bool(),
+                        "reentrant HWND destroyed before post-close checks"
+                    );
+                    SendMessageW(reentrant_hwnd, WM_MOUSELEAVE, None, None);
+                    SendMessageW(reentrant_hwnd, WM_RBUTTONUP, Some(WPARAM(0)), Some(click));
+                }
+                anyhow::ensure!(
+                    hover_after_reentrant.get() == 0,
+                    "hovered_status_change ran {} time(s) after re-entrant remove_window",
+                    hover_after_reentrant.get()
+                );
+                anyhow::ensure!(
+                    input_after_reentrant.get() == 0,
+                    "input ran {} time(s) after re-entrant remove_window",
+                    input_after_reentrant.get()
+                );
+
+                // 3. A minimized window closed before restoring must drop its stashed frame
+                // callback and not run `resize` or `request_frame` on a later `WM_SIZE`.
+                let minimized = cx
+                    .open_window(
+                        WindowOptions {
+                            show: false,
+                            ..Default::default()
+                        },
+                        |_, cx| cx.new(|_| Empty),
+                    )
+                    .await?;
+                let minimized_hwnd = minimized.update(cx, |_, window, _| window_hwnd(window))?;
+                let minimized_inner = platform.window_for_test(minimized_hwnd).unwrap();
+                let resize_after_close = Rc::new(Cell::new(0usize));
+                let orig_resize = minimized_inner.state.callbacks.resize.take();
+                minimized_inner.state.callbacks.resize.set(Some(Box::new({
+                    let resize_after_close = resize_after_close.clone();
+                    let mut orig_resize = orig_resize;
+                    move |size, scale| {
+                        resize_after_close.set(resize_after_close.get() + 1);
+                        if let Some(cb) = orig_resize.as_mut() {
+                            cb(size, scale);
+                        }
+                    }
+                })));
+                // SAFETY: The HWND belongs to this UI thread; `WM_SIZE` carries only integers.
+                unsafe {
+                    SendMessageW(
+                        minimized_hwnd,
+                        WM_SIZE,
+                        Some(WPARAM(SIZE_MINIMIZED as usize)),
+                        Some(LPARAM(0)),
+                    );
+                }
+                minimized.update(cx, |_, window, _| window.remove_window())?;
+                // SAFETY: The HWND is still live until the queued `DestroyWindow` task runs.
+                unsafe {
+                    anyhow::ensure!(
+                        IsWindow(Some(minimized_hwnd)).as_bool(),
+                        "minimized HWND destroyed before post-close WM_SIZE"
+                    );
+                    SendMessageW(
+                        minimized_hwnd,
+                        WM_SIZE,
+                        Some(WPARAM(SIZE_RESTORED as usize)),
+                        Some(LPARAM((100 & 0xffff) | (100 << 16))),
+                    );
+                }
+                anyhow::ensure!(
+                    minimized_inner
+                        .state
+                        .callbacks
+                        .request_frame
+                        .take()
+                        .is_none(),
+                    "request_frame was restored from restore_from_minimized after remove_window"
+                );
+                anyhow::ensure!(
+                    resize_after_close.get() == 0,
+                    "resize ran {} time(s) after remove_window",
+                    resize_after_close.get()
+                );
+                Ok(())
+            },
+        )?
     }
 }
