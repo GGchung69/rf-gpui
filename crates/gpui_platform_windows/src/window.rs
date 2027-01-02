@@ -1858,6 +1858,11 @@ impl A11yState {
         result
     }
 
+    /// The adapter is in use further up this thread's stack.
+    fn is_busy(&self) -> bool {
+        self.adapter.try_borrow_mut().is_err()
+    }
+
     fn flush_pending_focus(&self) {
         if let Some(focused) = self.pending_focus.take() {
             self.update_window_focus(focused);

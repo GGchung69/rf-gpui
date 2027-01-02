@@ -1305,6 +1305,12 @@ impl WindowsWindowInner {
         if let Some(result) = hidden_titlebar_getobject_result(self.hide_title_bar, lparam) {
             return Some(result);
         }
+        // Another program (a screen reader, a UI Automation client) can ask at any moment, also
+        // from a message pumped while the adapter is in use. Borrowing it again panicked inside
+        // the window procedure, which ends the process; Windows' own answer stands for this once.
+        if self.state.a11y.is_busy() {
+            return None;
+        }
         let result = self.state.a11y.with_adapter(|a11y| {
             a11y.adapter.handle_wm_getobject(
                 accesskit_windows::WPARAM(wparam.0),
