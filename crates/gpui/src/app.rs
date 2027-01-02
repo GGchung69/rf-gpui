@@ -92,7 +92,7 @@ mod visual_test_context;
 /// [Context::on_app_quit] before fully quitting.
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(200);
 
-pub use cell::AppAccessError;
+pub use cell::{AppAccessError, when_app_is_free};
 pub(crate) use cell::AppCell;
 
 /// Configuration and platform resources for an application. [`Self::run`] or

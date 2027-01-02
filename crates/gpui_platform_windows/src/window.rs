@@ -4004,6 +4004,65 @@ mod tests {
     }
 
     #[test]
+    fn a_task_woken_while_the_app_is_held_runs_when_it_is_free() -> anyhow::Result<()> {
+        use gpui::{AppContext, Application, Empty, WindowOptions};
+        use std::{rc::Rc, time::Duration};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage,
+        };
+
+        let _desktop = crate::WindowsPlatform::lock_desktop_for_test();
+        let reached = Rc::new(Cell::new(None));
+        let while_held = Rc::new(Cell::new(None));
+        Application::with_platform(Rc::new(crate::WindowsPlatform::new(false)?)).run({
+            let (reached, while_held) = (reached.clone(), while_held.clone());
+            move |cx| {
+                cx.set_quit_mode(gpui::QuitMode::Explicit);
+                let options = WindowOptions {
+                    show: false,
+                    ..Default::default()
+                };
+                let window = cx
+                    .open_window_sync(options, |_, cx| cx.new(|_| Empty))
+                    .unwrap();
+                cx.spawn({
+                    let reached = reached.clone();
+                    async move |cx| reached.set(Some(window.update(cx, |_, _, _| ()).is_ok()))
+                })
+                .detach();
+                // A call into Windows that pumps messages while the app is held.
+                let mut msg = MSG::default();
+                // SAFETY: the messages are this thread's own.
+                unsafe {
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&msg);
+                    }
+                }
+                while_held.set(reached.get());
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(100))
+                        .await;
+                    // SAFETY: this is the test's own UI thread.
+                    unsafe { PostQuitMessage(0) };
+                })
+                .detach();
+            }
+        });
+        anyhow::ensure!(
+            while_held.get().is_none(),
+            "the task ran while the app was held: {:?}",
+            while_held.get()
+        );
+        anyhow::ensure!(
+            reached.get() == Some(true),
+            "the task did not reach the app: {:?}",
+            reached.get()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_window_closed_with_a_drag_over_it_tells_the_helper_the_drag_left() -> anyhow::Result<()> {
         use gpui::WindowBounds;
         use std::rc::Rc;

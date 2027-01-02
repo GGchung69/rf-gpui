@@ -63,6 +63,52 @@ impl fmt::Debug for AppAccessError {
 
 impl std::error::Error for AppAccessError {}
 
+thread_local! {
+    /// How many updates hold an app on this thread, one inside the other.
+    static HELD: Cell<usize> = const { Cell::new(0) };
+    /// What waits for the last of them to end.
+    static WHEN_FREE: RefCell<Vec<Box<dyn FnOnce()>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Keeps `then` for the moment the app is free, if an update holds it on this thread now, and
+/// says whether it did. With a free app `then` is dropped, not called.
+///
+/// For a platform whose messages can be pumped from inside an update (on Windows any call that
+/// enters a message loop of its own: a COM call into another apartment, a native dialog). A
+/// foreground task run there cannot reach the app: its update fails and its result is lost.
+pub fn when_app_is_free(then: impl FnOnce() + 'static) -> bool {
+    let held = HELD.with(|held| held.get() > 0);
+    if held {
+        WHEN_FREE.with(|waiting| waiting.borrow_mut().push(Box::new(then)));
+    }
+    held
+}
+
+/// Held while an update holds the app.
+struct Held;
+
+impl Held {
+    fn enter() -> Self {
+        HELD.with(|held| held.set(held.get() + 1));
+        Held
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let left = HELD.with(|held| {
+            held.set(held.get() - 1);
+            held.get()
+        });
+        if left == 0 {
+            let waiting = WHEN_FREE.with(|waiting| std::mem::take(&mut *waiting.borrow_mut()));
+            for then in waiting {
+                then();
+            }
+        }
+    }
+}
+
 impl AppCell {
     pub(super) fn new(app: App) -> Self {
         Self {
@@ -130,6 +176,8 @@ impl AppCell {
     fn try_with_mut<R>(&self, f: impl FnOnce(&mut App) -> R) -> Result<R, AppAccessError> {
         self.check_available()?;
         let attempted = (Location::caller(), "mutable");
+        // Made before the borrow, so that it ends after it.
+        let _held = Held::enter();
         let mut app = self
             .app
             .try_borrow_mut()

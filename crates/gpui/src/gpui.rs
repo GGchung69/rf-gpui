@@ -148,6 +148,7 @@ pub use app::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use app::{TestAppBuilder, TestAppContext, VisualTestContext};
+pub use app::when_app_is_free;
 pub use asset_cache::{Asset, AssetLogger, Resource, hash};
 pub use assets::{
     AnyImageCache, AssetSource, BgraImage, DefaultImageDecoder, Image, ImageAssetLoader,

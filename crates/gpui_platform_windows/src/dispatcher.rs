@@ -70,6 +70,14 @@ impl ForegroundQueue {
         pump_events: impl FnOnce(),
         after_empty_pop: impl FnOnce(),
     ) {
+        // Windows pumped this message from inside an update (a call into another apartment, a
+        // native dialog opened by a click): a task run now cannot reach the app and its result
+        // is lost (a folder that says "Loading" for good, rustyfiles issue 8524). The wake comes
+        // again once the app is free; its flag stays set meanwhile, so there is only one.
+        let dispatcher = self.dispatcher.clone();
+        if gpui::when_app_is_free(move || dispatcher.repost_wake()) {
+            return;
+        }
         let start = Instant::now();
         let mut after_empty_pop = Some(after_empty_pop);
         while start.elapsed() < budget {
@@ -81,9 +89,7 @@ impl ForegroundQueue {
 
         log::debug!("foreground task timeout reached");
         pump_events();
-        if self.dispatcher.post_wake().is_err() {
-            self.dispatcher.wake_posted.store(false, Ordering::Release);
-        }
+        self.dispatcher.repost_wake();
     }
 
     fn next_runnable(
@@ -110,6 +116,11 @@ impl ForegroundQueue {
 
     /// The size/move timer does not consume the posted wake or own its flag.
     pub(crate) fn drain_during_resize(&self) {
+        // (a size/move loop entered from inside an update: see `handle_wake_with_idle_hook`; the
+        // posted wake is still there for these)
+        if gpui::when_app_is_free(|| {}) {
+            return;
+        }
         for runnable in self.receiver.clone().try_iter().map_while(Result::ok) {
             WindowsDispatcher::execute_runnable(runnable);
         }
@@ -125,6 +136,13 @@ struct WindowsDispatcher {
 }
 
 impl WindowsDispatcher {
+    /// Posts a wake whose flag is set already; without the message the flag must not stay.
+    fn repost_wake(&self) {
+        if self.post_wake().is_err() {
+            self.wake_posted.store(false, Ordering::Release);
+        }
+    }
+
     fn post_wake(&self) -> windows::core::Result<()> {
         // SAFETY: The wake carries only scalar values, with no borrowed payload.
         unsafe {
