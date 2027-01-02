@@ -334,11 +334,9 @@ impl WindowsWindowInner {
         // another display or scale meanwhile): the renderer is always given the size, and keeps
         // its swap chain when it is the same (upstream issue 492).
         if let Some(restore_from_minimized) = self.state.restore_from_minimized.take() {
-            let replaced = self.state.callbacks.request_frame.take();
             self.state
                 .callbacks
-                .request_frame
-                .set(replaced.or(Some(restore_from_minimized)));
+                .restore(|callbacks| &callbacks.request_frame, restore_from_minimized);
         }
 
         self.handle_size_change(true);
@@ -357,9 +355,11 @@ impl WindowsWindowInner {
         // In a task the app is held: the size is told when the task ends (see `reentry`).
         if crate::reentry::in_task() {
             crate::reentry::note_bounds(self.hwnd);
-        } else if let Some(mut callback) = self.state.callbacks.resize.take() {
-            callback(self.state.content_size(), self.state.scale_factor.get());
-            self.state.callbacks.resize.set(Some(callback));
+        } else {
+            self.state.callbacks.invoke(
+                |callbacks| &callbacks.resize,
+                |callback| callback(self.state.content_size(), self.state.scale_factor.get()),
+            );
         }
     }
 
@@ -417,9 +417,11 @@ impl WindowsWindowInner {
     }
 
     fn handle_close_msg(&self) -> Option<isize> {
-        if let Some(mut callback) = self.state.callbacks.should_close.take() {
-            let should_close = callback();
-            self.state.callbacks.should_close.set(Some(callback));
+        if let Some(should_close) = self
+            .state
+            .callbacks
+            .invoke(|callbacks| &callbacks.should_close, |callback| callback())
+        {
             if !should_close {
                 return Some(0);
             }
@@ -490,17 +492,18 @@ impl WindowsWindowInner {
         self.restore_cursor_after_hide();
         self.state.mouse_position.set(new_position);
 
-        let Some(mut func) = self.state.callbacks.input.take() else {
-            return Some(1);
-        };
-
         let input = PlatformInput::MouseMove(MouseMoveEvent {
             position: new_position,
             pressed_button,
             modifiers: current_modifiers(),
         });
-        let handled = !func(input).propagate;
-        self.state.callbacks.input.set(Some(func));
+        let Some(handled) = self
+            .state
+            .callbacks
+            .invoke(|callbacks| &callbacks.input, |func| !func(input).propagate)
+        else {
+            return Some(1);
+        };
         if handled { Some(0) } else { Some(1) }
     }
 
@@ -520,21 +523,20 @@ impl WindowsWindowInner {
         if let Some(platform) = self.resources.platform.upgrade() {
             platform.restore_cursor_visibility();
         }
-        if let Some(mut callback) = self.state.callbacks.hovered_status_change.take() {
-            callback(false);
-            self.state
-                .callbacks
-                .hovered_status_change
-                .set(Some(callback));
-        }
-        if let Some(mut func) = self.state.callbacks.input.take() {
-            func(PlatformInput::MouseExited(MouseExitEvent {
-                position: self.state.mouse_position.get(),
-                pressed_button: None,
-                modifiers: current_modifiers(),
-            }));
-            self.state.callbacks.input.set(Some(func));
-        }
+        self.state.callbacks.invoke(
+            |callbacks| &callbacks.hovered_status_change,
+            |callback| callback(false),
+        );
+        self.state.callbacks.invoke(
+            |callbacks| &callbacks.input,
+            |func| {
+                func(PlatformInput::MouseExited(MouseExitEvent {
+                    position: self.state.mouse_position.get(),
+                    pressed_button: None,
+                    modifiers: current_modifiers(),
+                }));
+            },
+        );
 
         Some(0)
     }
@@ -548,12 +550,14 @@ impl WindowsWindowInner {
         }) else {
             return suppress_system_menu.then_some(0);
         };
-        let Some(mut func) = self.state.callbacks.input.take() else {
+        if self
+            .state
+            .callbacks
+            .invoke(|callbacks| &callbacks.input, |func| func(input))
+            .is_none()
+        {
             return suppress_system_menu.then_some(0);
-        };
-
-        func(input);
-        self.state.callbacks.input.set(Some(func));
+        }
 
         // Always return 0 to indicate that the message was handled, so we could properly handle `ModifiersChanged` event.
         Some(0)
@@ -577,13 +581,13 @@ impl WindowsWindowInner {
             return Some(1);
         };
 
-        let Some(mut func) = self.state.callbacks.input.take() else {
+        let Some(handled) = self
+            .state
+            .callbacks
+            .invoke(|callbacks| &callbacks.input, |func| !func(input).propagate)
+        else {
             return Some(1);
         };
-
-        let handled = !func(input).propagate;
-
-        self.state.callbacks.input.set(Some(func));
 
         if handled { Some(0) } else { Some(1) }
     }
@@ -595,12 +599,13 @@ impl WindowsWindowInner {
             return Some(1);
         };
 
-        let Some(mut func) = self.state.callbacks.input.take() else {
+        let Some(handled) = self
+            .state
+            .callbacks
+            .invoke(|callbacks| &callbacks.input, |func| !func(input).propagate)
+        else {
             return Some(1);
         };
-
-        let handled = !func(input).propagate;
-        self.state.callbacks.input.set(Some(func));
 
         if handled { Some(0) } else { Some(1) }
     }
@@ -778,11 +783,9 @@ impl WindowsWindowInner {
 
     /// Gives the app a scroll event the platform made itself.
     fn dispatch_scroll(&self, event: PlatformInput) {
-        let Some(mut func) = self.state.callbacks.input.take() else {
-            return;
-        };
-        func(event);
-        self.state.callbacks.input.set(Some(func));
+        self.state
+            .callbacks
+            .invoke(|callbacks| &callbacks.input, |func| func(event));
     }
 
     fn handle_mouse_down_msg(
@@ -791,6 +794,9 @@ impl WindowsWindowInner {
         button: MouseButton,
         lparam: LPARAM,
     ) -> Option<isize> {
+        if self.state.callbacks.is_closed() {
+            return Some(1);
+        }
         self.state.pending_caption_cancel.set(None);
         // SAFETY: The receiving HWND belongs to this UI thread.
         unsafe { SetCapture(handle) };
@@ -812,7 +818,9 @@ impl WindowsWindowInner {
             first_mouse: false,
         });
         let handled = !func(input).propagate;
-        self.state.callbacks.input.set(Some(func));
+        self.state
+            .callbacks
+            .restore(|callbacks| &callbacks.input, func);
 
         if handled { Some(0) } else { Some(1) }
     }
@@ -908,15 +916,17 @@ impl WindowsWindowInner {
         position: Point<Pixels>,
         click_count: usize,
     ) -> Option<DispatchEventResult> {
-        let mut func = self.state.callbacks.input.take()?;
-        let result = func(PlatformInput::MouseUp(MouseUpEvent {
-            button,
-            position,
-            modifiers: current_modifiers(),
-            click_count,
-        }));
-        self.state.callbacks.input.set(Some(func));
-        Some(result)
+        self.state.callbacks.invoke(
+            |callbacks| &callbacks.input,
+            |func| {
+                func(PlatformInput::MouseUp(MouseUpEvent {
+                    button,
+                    position,
+                    modifiers: current_modifiers(),
+                    click_count,
+                }))
+            },
+        )
     }
 
     fn handle_xbutton_msg(
@@ -1001,9 +1011,6 @@ impl WindowsWindowInner {
             return Some(0);
         }
 
-        let Some(mut func) = self.state.callbacks.input.take() else {
-            return Some(1);
-        };
         let input = PlatformInput::Scroll(ScrollEvent {
             position,
             delta,
@@ -1011,8 +1018,13 @@ impl WindowsWindowInner {
             touch_phase: TouchPhase::Moved,
             source: ScrollSource::Pointer,
         });
-        let handled = !func(input).propagate;
-        self.state.callbacks.input.set(Some(func));
+        let Some(handled) = self
+            .state
+            .callbacks
+            .invoke(|callbacks| &callbacks.input, |func| !func(input).propagate)
+        else {
+            return Some(1);
+        };
 
         if handled { Some(0) } else { Some(1) }
     }
@@ -1077,7 +1089,9 @@ impl WindowsWindowInner {
             source: ScrollSource::Pointer,
         });
         let handled = !func(event).propagate;
-        self.state.callbacks.input.set(Some(func));
+        self.state
+            .callbacks
+            .restore(|callbacks| &callbacks.input, func);
 
         if handled { Some(0) } else { Some(1) }
     }
@@ -1271,20 +1285,24 @@ impl WindowsWindowInner {
                 // app borrowed then. The event could not be dispatched ("RefCell already
                 // borrowed ... dispatching input") and was lost, at every window an already
                 // running process opened for a second start.
-                if activated && let Some(mut func) = this.state.callbacks.input.take() {
-                    let input = PlatformInput::ModifiersChanged(ModifiersChangedEvent {
-                        modifiers: current_modifiers(),
-                        capslock: current_capslock(),
-                    });
-                    func(input);
-                    this.state.callbacks.input.set(Some(func));
+                if activated {
+                    this.state.callbacks.invoke(
+                        |callbacks| &callbacks.input,
+                        |func| {
+                            let input = PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                                modifiers: current_modifiers(),
+                                capslock: current_capslock(),
+                            });
+                            func(input);
+                        },
+                    );
                 }
-                this.state.a11y.update_window_focus(activated);
-                if this.is_registered()
-                    && let Some(mut func) = this.state.callbacks.active_status_change.take()
-                {
-                    func(activated);
-                    this.state.callbacks.active_status_change.set(Some(func));
+                if this.is_registered() {
+                    this.state.a11y.update_window_focus(activated);
+                    this.state.callbacks.invoke(
+                        |callbacks| &callbacks.active_status_change,
+                        |func| func(activated),
+                    );
                 }
             })
             .detach();
@@ -1293,6 +1311,9 @@ impl WindowsWindowInner {
     }
 
     fn handle_wm_getobject(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+        if self.state.callbacks.is_closed() {
+            return None;
+        }
         // When the window draws its own titlebar, Windows still keeps
         // `WS_SYSMENU` / `WS_MINIMIZEBOX` / `WS_MAXIMIZEBOX` so Snap Layouts,
         // the system menu, and window animations keep working, and collapses
@@ -1422,31 +1443,31 @@ impl WindowsWindowInner {
         self.resources
             .executor
             .spawn(async move {
-                if let Some(mut callback) = this.state.callbacks.display_changed.take() {
-                    callback();
-                    this.state.callbacks.display_changed.set(Some(callback));
-                }
+                this.state.callbacks.invoke(
+                    |callbacks| &callbacks.display_changed,
+                    |callback| callback(),
+                );
             })
             .detach();
     }
 
     fn hit_test(&self, handle: HWND, screen: POINT) -> Option<isize> {
-        if self.state.is_fullscreen() {
+        if self.state.is_fullscreen() || self.state.callbacks.is_closed() {
             return None;
         }
 
         // In a task the app is held and the callback cannot borrow it: the last answer stands in
         // (see `reentry`).
-        let callback = &self.state.callbacks.hit_test_window_control;
         let area = if crate::reentry::in_task() {
             self.state.last_control_area.get()
         } else {
             // The answer is kept only when the callback ran: while it is running itself (a nested
             // hit test) there is nothing to ask, and the last real answer must not be lost.
-            match callback.take() {
-                Some(mut hit_test) => {
-                    let area = hit_test();
-                    callback.set(Some(hit_test));
+            match self.state.callbacks.invoke(
+                |callbacks| &callbacks.hit_test_window_control,
+                |hit_test| hit_test(),
+            ) {
+                Some(area) => {
                     self.state.last_control_area.set(area);
                     area
                 }
@@ -1592,7 +1613,9 @@ impl WindowsWindowInner {
             modifiers: current_modifiers(),
         });
         let handled = !func(input).propagate;
-        self.state.callbacks.input.set(Some(func));
+        self.state
+            .callbacks
+            .restore(|callbacks| &callbacks.input, func);
 
         if handled { Some(0) } else { None }
     }
@@ -1659,6 +1682,9 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        if self.state.callbacks.is_closed() {
+            return None;
+        }
         self.state.pending_caption_cancel.set(None);
         // Only app-drawn caption buttons are ours to end. With the OS title bar
         // `DefWindowProc` owns the press, its capture and the action.
@@ -1705,7 +1731,9 @@ impl WindowsWindowInner {
                 first_mouse: false,
             });
             let handled = !func(input).propagate;
-            self.state.callbacks.input.set(Some(func));
+            self.state
+                .callbacks
+                .restore(|callbacks| &callbacks.input, func);
 
             if handled {
                 // The app took the press, so only the capture stays ours: it
@@ -1864,10 +1892,10 @@ impl WindowsWindowInner {
                     return;
                 }
                 this.state.last_visibility.set(Some(visibility));
-                if let Some(mut callback) = this.state.callbacks.visibility_change.take() {
-                    callback(visibility);
-                    this.state.callbacks.visibility_change.set(Some(callback));
-                }
+                this.state.callbacks.invoke(
+                    |callbacks| &callbacks.visibility_change,
+                    |callback| callback(visibility),
+                );
             })
             .detach();
     }
@@ -1982,18 +2010,29 @@ impl WindowsWindowInner {
         // gives it back. When this message is handled in a nested message loop while the
         // input callback is running, deliver `Ended` once that update completes instead.
         let ended = PlatformInput::FileDrop(FileDropEvent::Ended);
-        if let Some(mut func) = self.state.callbacks.input.take() {
-            func(ended);
-            self.state.callbacks.input.set(Some(func));
-        } else {
+        if self
+            .state
+            .callbacks
+            .invoke(|callbacks| &callbacks.input, |func| func(ended))
+            .is_none()
+            && !self.state.callbacks.is_closed()
+        {
             let this = self.clone();
             self.resources
                 .executor
                 .spawn(async move {
-                    if let Some(mut func) = this.state.callbacks.input.take() {
-                        func(ended);
-                        this.state.callbacks.input.set(Some(func));
-                    } else {
+                    if this
+                        .state
+                        .callbacks
+                        .invoke(
+                            |callbacks| &callbacks.input,
+                            |func| {
+                                func(PlatformInput::FileDrop(FileDropEvent::Ended));
+                            },
+                        )
+                        .is_none()
+                        && !this.state.callbacks.is_closed()
+                    {
                         log::error!("dropped FileDropEvent::Ended: input callback is in use");
                     }
                 })
@@ -2084,12 +2123,20 @@ impl WindowsWindowInner {
 
         let events = self.state.direct_manipulation.drain_events();
         if !events.is_empty() {
-            if let Some(mut func) = self.state.callbacks.input.take() {
-                for event in events {
-                    func(event);
-                }
-                self.state.callbacks.input.set(Some(func));
-            }
+            self.state.callbacks.invoke(
+                |callbacks| &callbacks.input,
+                |func| {
+                    for event in events {
+                        if self.state.callbacks.is_closed() {
+                            break;
+                        }
+                        func(event);
+                    }
+                },
+            );
+        }
+        if self.state.callbacks.is_closed() {
+            return Some(0);
         }
         // Direct Manipulation advances a touchpad gesture only when `update`
         // runs, so keep requesting frames while a gesture or its inertia runs.
@@ -2104,6 +2151,9 @@ impl WindowsWindowInner {
         // One slice of a finger's fling.
         if let Some(event) = self.touch_fling_step() {
             self.dispatch_scroll(event);
+        }
+        if self.state.callbacks.is_closed() {
+            return Some(0);
         }
 
         let force_render = force_render || self.state.force_render_pending.take();
@@ -2133,7 +2183,12 @@ impl WindowsWindowInner {
             crate::frame_log::record(start, start.elapsed());
         }
 
-        self.state.callbacks.request_frame.set(Some(request_frame));
+        self.state
+            .callbacks
+            .restore(|callbacks| &callbacks.request_frame, request_frame);
+        if self.state.callbacks.is_closed() {
+            return Some(0);
+        }
         self.update_ime_enabled(handle);
 
         // What the platform plays out frame by frame needs the next frame asked for: the core
@@ -2199,13 +2254,10 @@ impl WindowsWindowInner {
             };
         }
         if !self.state.hovered.replace(true) {
-            if let Some(mut callback) = self.state.callbacks.hovered_status_change.take() {
-                callback(true);
-                self.state
-                    .callbacks
-                    .hovered_status_change
-                    .set(Some(callback));
-            }
+            self.state.callbacks.invoke(
+                |callbacks| &callbacks.hovered_status_change,
+                |callback| callback(true),
+            );
         }
     }
 
@@ -2215,7 +2267,12 @@ impl WindowsWindowInner {
     {
         let mut input_handler = self.state.input_handler.take()?;
         let result = f(&mut input_handler);
-        self.state.input_handler.set(Some(input_handler));
+        if !self.state.callbacks.is_closed() {
+            let current = self.state.input_handler.take();
+            self.state
+                .input_handler
+                .set(current.or(Some(input_handler)));
+        }
         Some(result)
     }
 
@@ -2227,7 +2284,12 @@ impl WindowsWindowInner {
         let scale_factor = self.state.scale_factor.get();
 
         let result = f(&mut input_handler, scale_factor);
-        self.state.input_handler.set(Some(input_handler));
+        if !self.state.callbacks.is_closed() {
+            let current = self.state.input_handler.take();
+            self.state
+                .input_handler
+                .set(current.or(Some(input_handler)));
+        }
         result
     }
 }
